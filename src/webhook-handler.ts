@@ -11,6 +11,8 @@ import {
   resolveLineWorksChannelConfig,
 } from "./channel-config.js";
 import type { LineWorksInboundMessage } from "./inbound-context.js";
+import { parseDmBotNos, stripMentionTokens } from "./mentions.js";
+import type { LineWorksPeer, LineWorksPeerLookup } from "./peer-registry.js";
 import type { ResolvedLineWorksAccount } from "./types.js";
 import {
   LINEWORKS_SIGNATURE_HEADER,
@@ -25,12 +27,97 @@ const webhookInFlightLimiter = createWebhookInFlightLimiter();
 export interface LineWorksWebhookHandlerDeps {
   account: ResolvedLineWorksAccount;
   deliver: (msg: LineWorksInboundMessage) => Promise<null>;
+  /**
+   * Registry of co-hosted bot accounts. When set, a group text that @mentions
+   * other locally-hosted bots is fanned out to them — LINE WORKS only delivers
+   * the webhook to the first-mentioned bot. Omit to disable fan-out.
+   */
+  peers?: LineWorksPeerLookup;
   log?: {
     info: (...args: unknown[]) => void;
     warn: (...args: unknown[]) => void;
     error: (...args: unknown[]) => void;
   };
   bodyTimeoutMs?: number;
+}
+
+type FanOutLog = {
+  info?: (...args: unknown[]) => void;
+  warn?: (...args: unknown[]) => void;
+  error?: (...args: unknown[]) => void;
+};
+
+/**
+ * Re-dispatch a group message to the other locally-hosted bots it @mentions.
+ *
+ * LINE WORKS delivers a multi-bot mention to only the first-mentioned bot, so
+ * the receiving bot fans the message out to its peers. Single-layer by design:
+ * messages authored by one of our own bots are dropped, and fan-out uses each
+ * peer's internal `deliver` (which never re-enters this webhook), so there is
+ * no cascade. Each peer re-applies its own channel/sender access control; the
+ * mention gate is skipped because the peer was, by definition, mentioned.
+ */
+export async function fanOutToLineWorksPeers(params: {
+  text: string;
+  selfBotId: string;
+  channelId: string;
+  senderId: string | undefined;
+  from: string;
+  senderName: string;
+  peers: LineWorksPeerLookup;
+  log?: FanOutLog;
+}): Promise<void> {
+  const { text, selfBotId, channelId, senderId, from, senderName, peers, log } = params;
+
+  // Echo guard: never fan out a message one of our own bots authored.
+  if (senderId && peers.botIdentities().has(senderId)) return;
+
+  const seen = new Set<string>();
+  const targets: LineWorksPeer[] = [];
+  for (const botNo of parseDmBotNos(text)) {
+    if (botNo === selfBotId || seen.has(botNo)) continue;
+    seen.add(botNo);
+    const peer = peers.findByBotId(botNo);
+    if (peer) targets.push(peer);
+    else log?.info?.(`lineworks: fan-out skip botNo=${botNo} (not a local account)`);
+  }
+  if (targets.length === 0) return;
+
+  const body = stripMentionTokens(text);
+
+  await Promise.all(
+    targets.map(async ({ account, deliver }) => {
+      const resolved = resolveLineWorksChannelConfig({
+        channelId,
+        channels: account.channels,
+        groupPolicy: account.groupPolicy,
+        defaultRequireMention: account.requireMention,
+      });
+      if (!resolved.allowed) {
+        log?.info?.(`lineworks: fan-out skip ${account.accountId} (channel not allowed)`);
+        return;
+      }
+      const users = resolved.users.length > 0 ? resolved.users : account.groupAllowFrom;
+      if (!isSenderAllowedByUsers(users, senderId)) {
+        log?.info?.(`lineworks: fan-out skip ${account.accountId} (sender not allowed)`);
+        return;
+      }
+      log?.info?.(
+        `lineworks: fan-out → ${account.accountId} (botId=${account.botId}) channelId=${channelId.slice(0, 8)}`,
+      );
+      await deliver({
+        body,
+        from,
+        senderName,
+        conversationId: channelId,
+        chatType: "group",
+        accountId: account.accountId,
+        commandAuthorized: true,
+      }).catch((err) =>
+        log?.error?.(`lineworks: fan-out deliver failed for ${account.accountId}: ${String(err)}`),
+      );
+    }),
+  );
 }
 
 function respondJson(
@@ -115,7 +202,7 @@ function isMentioningBot(
 }
 
 export function createLineWorksWebhookHandler(deps: LineWorksWebhookHandlerDeps) {
-  const { account, deliver, log } = deps;
+  const { account, deliver, log, peers } = deps;
   const inFlightKey = `lineworks:${account.accountId}`;
 
   return async (req: IncomingMessage, res: ServerResponse) => {
@@ -303,6 +390,29 @@ export function createLineWorksWebhookHandler(deps: LineWorksWebhookHandlerDeps)
       void deliver(msg).catch((err) => {
         log?.error?.(`lineworks: deliver failed: ${String(err)}`);
       });
+
+      // Local multi-bot fan-out: LINE WORKS only webhooks the first-mentioned
+      // bot, so re-dispatch group text mentions to co-hosted peers. Also
+      // fire-and-forget; never blocks or fails the ack we already sent.
+      if (
+        peers &&
+        event.kind === "channel-message" &&
+        event.source.type === "channel" &&
+        content.type === "text"
+      ) {
+        void fanOutToLineWorksPeers({
+          text: content.text,
+          selfBotId: account.botId,
+          channelId: event.source.channelId,
+          senderId: event.source.userId,
+          from,
+          senderName: from,
+          peers,
+          log,
+        }).catch((err) => {
+          log?.error?.(`lineworks: fan-out failed: ${String(err)}`);
+        });
+      }
     } finally {
       requestLifecycle.release();
     }

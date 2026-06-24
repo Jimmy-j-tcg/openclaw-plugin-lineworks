@@ -4,6 +4,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { describe, expect, it, vi } from "vitest";
 import { createLineWorksWebhookHandler } from "./webhook-handler.js";
 import type { LineWorksInboundMessage } from "./inbound-context.js";
+import { LineWorksPeerRegistry } from "./peer-registry.js";
 import type { ResolvedLineWorksAccount } from "./types.js";
 
 const SECRET = "bot-secret-xyz";
@@ -197,6 +198,53 @@ describe("webhook-handler — group preflight", () => {
     expect(withMention.statusCode).toBe(204);
     expect(without.statusCode).toBe(204);
     expect(deliver).toHaveBeenCalledTimes(1);
+  });
+
+  it("fans a multi-bot mention out to a co-hosted peer", async () => {
+    const deliver = vi.fn().mockResolvedValue(null);
+    const peerDeliver = vi.fn().mockResolvedValue(null);
+    const peers = new LineWorksPeerRegistry();
+    peers.register({
+      account: baseAccount({ accountId: "a2", botId: "222", groupPolicy: "open" }),
+      deliver: peerDeliver,
+    });
+    const handler = createLineWorksWebhookHandler({
+      account: baseAccount({ botId: "111", groupPolicy: "open" }),
+      deliver,
+      peers,
+    });
+    const result = await postEvent(
+      handler,
+      channelMessage("C1", "U1", '<dm botNo="222">@學妹</dm> Hello 大家'),
+    );
+    expect(result.statusCode).toBe(204);
+    expect(deliver).toHaveBeenCalledTimes(1); // receiving bot replies itself
+    expect(peerDeliver).toHaveBeenCalledTimes(1); // peer fanned out to
+    const peerMsg = peerDeliver.mock.calls[0]![0] as LineWorksInboundMessage;
+    expect(peerMsg.accountId).toBe("a2");
+    expect(peerMsg.body).toBe("Hello 大家");
+  });
+
+  it("does not fan out a DM (only group channel messages)", async () => {
+    const deliver = vi.fn().mockResolvedValue(null);
+    const peerDeliver = vi.fn().mockResolvedValue(null);
+    const peers = new LineWorksPeerRegistry();
+    peers.register({
+      account: baseAccount({ accountId: "a2", botId: "222", groupPolicy: "open" }),
+      deliver: peerDeliver,
+    });
+    const handler = createLineWorksWebhookHandler({
+      account: baseAccount({ dmPolicy: "open" }),
+      deliver,
+      peers,
+    });
+    await postEvent(handler, {
+      type: "message",
+      source: { userId: "U1", domainId: "d-1" },
+      content: { type: "text", text: '<dm botNo="222">@學妹</dm> hi' },
+    });
+    expect(deliver).toHaveBeenCalledTimes(1);
+    expect(peerDeliver).not.toHaveBeenCalled();
   });
 
   it("user-message (DM) is not affected by group preflight", async () => {
