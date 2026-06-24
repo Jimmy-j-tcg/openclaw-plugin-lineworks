@@ -1,8 +1,10 @@
 import type { OpenClawConfig } from "openclaw/plugin-sdk/account-resolution";
 import { registerPluginHttpRoute } from "openclaw/plugin-sdk/webhook-ingress";
 import { hasLineWorksCredentials } from "./accounts.js";
+import type { LineWorksInboundMessage } from "./inbound-context.js";
 import { dispatchLineWorksInboundTurn } from "./inbound-turn.js";
 import { handleOAuthCallback, handleOAuthStart } from "./oauth.js";
+import { lineWorksPeers } from "./peer-registry.js";
 import type { ResolvedLineWorksAccount } from "./types.js";
 import { createLineWorksWebhookHandler } from "./webhook-handler.js";
 
@@ -98,15 +100,19 @@ export function registerLineWorksWebhookRoute(params: {
     activeRouteUnregisters.delete(key);
   }
 
+  const adapterLog = createLogAdapter(log);
+  const deliver = async (msg: LineWorksInboundMessage) =>
+    await dispatchLineWorksInboundTurn({ account, msg, log: adapterLog });
+
+  // Register this account as a fan-out peer so co-hosted bots can re-dispatch
+  // multi-bot mentions to it (LINE WORKS only webhooks the first-mentioned bot).
+  lineWorksPeers.register({ account, deliver });
+
   const handler = createLineWorksWebhookHandler({
     account,
-    deliver: async (msg) =>
-      await dispatchLineWorksInboundTurn({
-        account,
-        msg,
-        log: createLogAdapter(log),
-      }),
-    log: createLogAdapter(log),
+    deliver,
+    peers: lineWorksPeers,
+    log: adapterLog,
   });
 
   const unregister = registerPluginHttpRoute({
@@ -159,5 +165,6 @@ export function registerLineWorksWebhookRoute(params: {
     unregisterOAuthStart?.();
     unregisterOAuthCallback?.();
     activeRouteUnregisters.delete(key);
+    lineWorksPeers.unregister(account.accountId);
   };
 }

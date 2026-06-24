@@ -214,6 +214,25 @@ PEM through config loaders can subtly corrupt it.
 }
 ```
 
+### Multi-bot mentions (local fan-out)
+
+LINE WORKS delivers a group message that `@mentions` several bots **only to the
+first-mentioned bot** — the other mentioned bots receive no webhook at all
+(unlike Slack, which delivers an event to every mentioned app). To work around
+this, the first bot that receives the webhook re-dispatches the message to the
+other mentioned bots **that are hosted as accounts on the same gateway**, so
+each replies as itself.
+
+- Triggers only for group messages sent by a human (not bot-authored — keeps it
+  single-layer, no cascade).
+- A mentioned bot is matched by its `botId` (LINE WORKS embeds it as the
+  `botNo` of the mention token). Mentioned bots that aren't local accounts are
+  silently skipped — they live on another deployment this gateway can't reach.
+- Each fanned-out bot re-applies **its own** `groupPolicy` / per-channel
+  `users` access control; only the mention gate is skipped (it was mentioned).
+
+No configuration needed — it's automatic for bots sharing one `accounts` map.
+
 ---
 
 ## Outbound message formats
